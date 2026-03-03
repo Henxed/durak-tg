@@ -324,6 +324,7 @@ class DurakGame {
         this.difficulty = 'medium';
         this.playerPassedToss = false;
         this.isTaking = false;
+        this.boutDefenderCardLimit = 0;
     }
 
     startNewGame(botCount, mode, diff) {
@@ -331,6 +332,7 @@ class DurakGame {
         this.difficulty = diff;
         this.playerPassedToss = false;
         this.isTaking = false;
+        this.boutDefenderCardLimit = 0;
         this.table = [];
         this.selectedCardIdx = null;
         this.players = [{ id:0, visualId:'me', type:'human', name:"Вы", hand:[], isOut: false }];
@@ -363,6 +365,7 @@ class DurakGame {
         this.defenderIdx = state.defenderIdx;
         this.playerPassedToss = state.playerPassedToss;
         this.isTaking = state.isTaking || false;
+        this.boutDefenderCardLimit = state.boutDefenderCardLimit || 0;
         
         this.trump = new Card(state.trump.suit, state.trump.rank);
         this.deck = state.deck.map(c => new Card(c.suit, c.rank));
@@ -395,9 +398,65 @@ class DurakGame {
             attackerIdx: this.attackerIdx,
             defenderIdx: this.defenderIdx,
             playerPassedToss: this.playerPassedToss,
-            isTaking: this.isTaking
+            isTaking: this.isTaking,
+            boutDefenderCardLimit: this.boutDefenderCardLimit
         };
         app.saveGame(JSON.stringify(state));
+    }
+
+    getCurrentBoutCardLimit() {
+        const defender = this.players[this.defenderIdx];
+        if (!defender) return 0;
+        if (this.table.length === 0) return defender.hand.length;
+        return this.boutDefenderCardLimit || defender.hand.length;
+    }
+
+    rememberBoutLimit() {
+        if (this.table.length === 0) {
+            const defender = this.players[this.defenderIdx];
+            this.boutDefenderCardLimit = defender ? defender.hand.length : 0;
+        }
+    }
+
+    canTransferToNextDefender() {
+        const nextDefenderIdx = this.getNextActiveIndex(this.defenderIdx);
+        const nextDefender = this.players[nextDefenderIdx];
+        if (!nextDefender || nextDefender.isOut) return false;
+        const cardsAfterTransfer = this.table.length + 1;
+        return nextDefender.hand.length >= cardsAfterTransfer;
+    }
+
+    getBestTossCardIndex(player) {
+        let tossIdx = -1;
+        let minWeight = 100;
+
+        player.hand.forEach((c, i) => {
+            if (!this.canAttack(c)) return;
+            if (!this.evaluateToss(player, c, this.isTaking)) return;
+            const w = this.getCardWeight(c);
+            if (w < minWeight) {
+                minWeight = w;
+                tossIdx = i;
+            }
+        });
+
+        return tossIdx;
+    }
+
+    tryOtherBotToss() {
+        for (let i = 1; i < this.players.length; i++) {
+            if (i === this.attackerIdx || i === this.defenderIdx) continue;
+            const bot = this.players[i];
+            if (bot.isOut || bot.type !== 'bot') continue;
+
+            const tossIdx = this.getBestTossCardIndex(bot);
+            if (tossIdx !== -1) {
+                this.showMessage(`${bot.name.toUpperCase()} ПОДКИНУЛ`);
+                this.playCard(i, tossIdx, 'attack');
+                return true;
+            }
+        }
+        return false;
     }
 
     updateVisualVisibility() {
@@ -579,15 +638,7 @@ class DurakGame {
             return;
         }
 
-        let tossIdx = -1; let minWeight = 100;
-        bot.hand.forEach((c, i) => {
-            if (this.canAttack(c)) {
-                if (this.evaluateToss(bot, c, this.isTaking)) {
-                    let w = this.getCardWeight(c);
-                    if (w < minWeight) { minWeight = w; tossIdx = i; }
-                }
-            }
-        });
+        let tossIdx = this.getBestTossCardIndex(bot);
 
         let cardsOnTable = this.table.length - (this.isTaking ? 0 : this.table.filter(p=>p.defend).length);
         
@@ -620,21 +671,12 @@ class DurakGame {
                 }
                 
                 if (otherBotCanToss) {
-                    // Ждем, пока другие боты решат подкинуть или нет
-                    // В реальной игре здесь должен быть ход следующего бота
-                    // Упрощенно - просто продолжаем
                     this.showMessage("СОПЕРНИКИ РЕШАЮТ...");
-                    // Имитируем задержку и передаем ход следующему боту
                     setTimeout(() => {
-                        if(app.isGameActive) {
-                            // Здесь должна быть логика передачи хода следующему боту
-                            // Пока просто продолжаем защиту/взятие
-                            if (this.isTaking) {
-                                this.takeCards(this.defenderIdx);
-                            } else {
-                                this.showMessage("БИТО!");
-                                setTimeout(() => { if(app.isGameActive) this.endBout(false); }, 1500);
-                            }
+                        if (!app.isGameActive) return;
+                        if (!this.tryOtherBotToss()) {
+                            if (this.isTaking) this.takeCards(this.defenderIdx);
+                            else if (this.isTableCovered()) this.endBout(false);
                         }
                     }, BOT_DELAY);
                     return;
@@ -659,7 +701,7 @@ class DurakGame {
         const attack = this.getLastUnbeaten();
         if (!attack || this.players[this.defenderIdx].type !== 'bot') return;
 
-        if (this.gameMode === 'transfer' && this.table.every(p => !p.defend)) {
+        if (this.gameMode === 'transfer' && this.table.every(p => !p.defend) && this.canTransferToNextDefender()) {
             const tIdx = bot.hand.findIndex(c => c.rank === attack.rank);
             if (tIdx !== -1) { 
                 if (this.difficulty !== 'easy' || Math.random() > 0.3) { this.botPlayCard(tIdx, 'transfer'); return; }
@@ -687,11 +729,14 @@ class DurakGame {
         soundManager.playCard();
 
         if (type === 'transfer') {
+            this.rememberBoutLimit();
             this.table.push({ attack: card, defend: null });
             this.showMessage("ПЕРЕВОД!");
             this.attackerIdx = this.defenderIdx;
             this.defenderIdx = this.getNextActiveIndex(this.defenderIdx);
+            this.boutDefenderCardLimit = Math.min(this.boutDefenderCardLimit, this.players[this.defenderIdx].hand.length);
         } else if (type === 'attack') {
+            this.rememberBoutLimit();
             this.table.push({ attack: card, defend: null });
             this.playerPassedToss = false; 
         } else {
@@ -792,7 +837,12 @@ class DurakGame {
         } 
         else if(this.defenderIdx === 0) {
             if(this.gameMode === 'transfer' && this.table.length > 0 && this.table.every(p => !p.defend) && card.rank === this.table[0].attack.rank) {
-                this.playCard(0, cardIdx, 'transfer');
+                if (this.canTransferToNextDefender()) this.playCard(0, cardIdx, 'transfer');
+                else {
+                    this.showMessage("НЕЛЬЗЯ ПЕРЕВЕСТИ (НЕ ХВАТИТ КАРТ У СЛЕДУЮЩЕГО)");
+                    this.selectedCardIdx = null;
+                    this.updateUI();
+                }
             } else {
                 const targetPair = this.findBestTarget(card);
                 if(targetPair) this.playCard(0, cardIdx, 'defend', targetPair);
@@ -833,11 +883,14 @@ class DurakGame {
         soundManager.playCard();
 
         if (type === 'transfer') {
+            this.rememberBoutLimit();
             this.table.push({ attack: card, defend: null });
             this.showMessage("ПЕРЕВОД!");
             this.attackerIdx = this.defenderIdx;
             this.defenderIdx = this.getNextActiveIndex(this.defenderIdx);
+            this.boutDefenderCardLimit = Math.min(this.boutDefenderCardLimit, this.players[this.defenderIdx].hand.length);
         } else if (type === 'attack') {
+            this.rememberBoutLimit();
             this.table.push({ attack: card, defend: null });
         } else { 
             const pair = targetPair || this.table.find(p => !p.defend);
@@ -965,6 +1018,9 @@ class DurakGame {
         // Считаем, сколько карт ему ЕЩЕ нужно отбить (непокрытые карты на столе)
         const unbeatenCount = this.table.filter(p => !p.defend).length;
         // Если бот забирает, он всё равно не может взять больше, чем у него было карт на начало хода
+        const limit = this.getCurrentBoutCardLimit();
+        if (this.table.length >= limit) return false;
+
         if (unbeatenCount >= defender.hand.length && !this.isTaking) return false;
         // Если бот УЖЕ нажал "беру", мы можем подкинуть только столько, сколько у него осталось места в руке
         if (this.isTaking && unbeatenCount >= defender.hand.length) return false;
@@ -1008,6 +1064,7 @@ class DurakGame {
         this.playerPassedToss = false;
         this.isTaking = false;
         this.isProcessing = false;
+        this.boutDefenderCardLimit = 0;
 
         this.dealCards(6);
         this.updateStatus(); 
